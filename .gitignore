@@ -1,0 +1,14 @@
+.DS_Store
+.Rhistory
+.Rapp.history
+.RData
+.Rproj.user/
+data/
+*.rds
+*.RDS
+*.csv
+*.csv.gz
+*.parquet
+*.aux
+*.log
+*_files/

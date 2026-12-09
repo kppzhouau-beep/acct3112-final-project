@@ -1,0 +1,300 @@
+---
+output:
+  pdf_document:
+    latex_engine: xelatex
+geometry: "paperwidth=36in,paperheight=48in,left=0.8in,right=0.8in,top=0.7in,bottom=0.7in"
+mainfont: "lmsans10-regular.otf"
+mainfontoptions:
+  - "BoldFont=lmsans10-bold.otf"
+  - "ItalicFont=lmsans10-oblique.otf"
+  - "BoldItalicFont=lmsans10-boldoblique.otf"
+header-includes:
+  - \usepackage{xcolor}
+  - \usepackage{booktabs}
+  - \usepackage{float}
+  - \pagestyle{empty}
+  - \setlength{\parindent}{0pt}
+  - \renewcommand{\arraystretch}{1.16}
+  - \definecolor{navy}{HTML}{0A2342}
+  - \definecolor{blue}{HTML}{163D68}
+  - \definecolor{ink}{HTML}{1A2C3D}
+  - \definecolor{muted}{HTML}{4B6176}
+  - \definecolor{pale}{HTML}{ECF2F8}
+  - \definecolor{lineblue}{HTML}{C8D7E6}
+  - '\newcommand{\panel}[1]{\par\vspace{0.16in}\begingroup\setlength{\fboxsep}{0.15in}\noindent\colorbox{navy}{\parbox{\dimexpr\linewidth-2\fboxsep\relax}{\centering\color{white}\fontsize{40}{46}\selectfont\bfseries #1\par}}\endgroup\par\vspace{0.16in}}'
+  - '\newcommand{\subhead}[1]{\par\vspace{0.22in}{\color{blue}\fontsize{32}{38}\selectfont\bfseries #1\par}\vspace{0.07in}}'
+  - '\newcommand{\postbody}{\fontsize{32}{42}\selectfont\color{ink}\raggedright\setlength{\parskip}{0.18in}}'
+  - '\newcommand{\postnote}[1]{{\color{muted}\fontsize{28}{36}\selectfont #1\par}}'
+params:
+  merged_rds: "part_abc_company_year_candidates.rds"
+---
+
+```{r setup, include=FALSE}
+library(dplyr)
+library(ggplot2)
+library(knitr)
+opts_chunk$set(echo = FALSE, message = FALSE, fig.pos = "H")
+if (!file.exists(params$merged_rds)) {
+  stop("Set merged_rds to the saved company-year panel or the panel rebuilt by final_report.Rmd.")
+}
+panel <- readRDS(params$merged_rds)
+```
+
+```{r analysis-samples, include=FALSE}
+stopifnot(!anyDuplicated(panel[c("gvkey", "patent_year")]))
+main <- panel %>%
+  filter(patent_link_found, return_usable) %>%
+  mutate(patent_group = ifelse(patent_count == 1, "1 patent",
+                               ifelse(patent_count <= 5, "2-5 patents", "6+ patents")),
+         patent_group = factor(patent_group, levels = c("1 patent", "2-5 patents", "6+ patents")))
+citation <- main %>% filter(citation_usable)
+extended <- panel %>% filter(patent_link_found, is.finite(car))
+single_link <- main %>% filter(!has_multi_link)
+short_window <- extended %>% filter(!return_usable)
+stopifnot(all(short_window$months_required < 12),
+          all(short_window$months_with_return == short_window$months_required))
+stopifnot(all(main$months_required == 12 & main$months_with_return == 12),
+          all(main$patent_count > 0), all(citation$citation_complete),
+          all(citation$citation_patents == citation$patent_count),
+          all(is.na(panel$citations_6m_mean[panel$patent_year == 2019])))
+```
+
+```{r return-models, include=FALSE}
+adjusted <- car ~ log_patents_observed + firm_size + profitability + factor(patent_year)
+m_simple <- lm(car ~ log_patents_observed, data = main, na.action = na.fail)
+m_main <- lm(adjusted, data = main, na.action = na.fail)
+m_short <- lm(adjusted, data = extended, na.action = na.fail)
+m_link <- lm(adjusted, data = single_link, na.action = na.fail)
+m_q <- lm(adjusted, data = citation, na.action = na.fail)
+m_qc <- lm(car ~ log_patents_observed + firm_size + profitability +
+             factor(patent_year) + citations_6m_mean, data = citation, na.action = na.fail)
+cite_term <- "citations_6m_mean"
+pat_term <- "log_patents_observed"
+stopifnot(nobs(m_simple) == nrow(main), nobs(m_main) == nrow(main),
+          nobs(m_q) == nrow(citation), nobs(m_qc) == nrow(citation),
+          identical(rownames(model.frame(m_q)), rownames(model.frame(m_qc))))
+cite_ci <- confint(m_qc, cite_term)
+beta <- unname(coef(m_main)[pat_term])
+```
+
+```{r patent-groups, include=FALSE}
+groups <- main %>%
+  group_by(patent_group) %>%
+  summarize(N = n(), Mean = mean(100 * car), Median = median(100 * car), .groups = "drop")
+```
+
+```{=latex}
+\begingroup
+\setlength{\fboxsep}{0.47in}
+\noindent\colorbox{navy}{\parbox{\dimexpr\textwidth-2\fboxsep\relax}{%
+\color{white}
+{\fontsize{29}{34}\selectfont\bfseries ACCT 3112 \hfill FINAL PROJECT\par}
+\vspace{0.36in}
+{\centering\fontsize{80}{88}\selectfont\bfseries Corporate Innovation and Future Stock Returns\par}
+\vspace{0.21in}
+{\centering\fontsize{34}{41}\selectfont Xi Cheng \quad\textbullet\quad Zhou Zhengyu \quad\textbullet\quad Xie Hongyi\par}
+\vspace{0.30in}
+{\centering\fontsize{38}{46}\selectfont Among firms with matched grants, higher annual patent counts were associated with higher subsequent market-adjusted returns.\par}
+{\centering\fontsize{30}{38}\selectfont Adding six-month citations barely changed in-sample fit. The citation estimate was imprecise.\par}
+}}
+\endgroup
+\par\vspace{0.36in}
+
+\noindent
+\begin{minipage}[t]{0.319\textwidth}
+\vspace{0pt}
+\postbody
+
+\panel{Introduction}
+Each grant counts equally in a patent total. Early citations indicate which inventions later patents reference soon after grant.
+
+\textbf{1. Patent quantity.} Do firms with more granted patents earn higher future market-adjusted returns?
+
+\textbf{2. Early citations.} Do early citations help explain future returns once we account for how many patents a firm received?
+
+\panel{Data and Sample}
+\subhead{Sources and matching}
+We combine 2011--2019 WRDS patent grants and company links with Compustat financials and CRSP returns.
+
+The extracts contain 2.68 million distinct grants and 1.47 million patent--company pairs. Each patent counts once for each linked company. We flag multiple links and require at least one matched grant in the main regressions.
+
+\subhead{Financial records}
+Within each calendar year, we take the latest fiscal year-end in the eligible reporting format. We then require USD reporting, positive assets and recorded operating income after depreciation.
+
+\subhead{Company-year sample}
+\begingroup
+\fontsize{31}{40}\selectfont
+\setlength{\tabcolsep}{0pt}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lr}
+\toprule
+\textbf{Screen} & \textbf{Company-years}\\
+\midrule
+Financial company-years & `r format(nrow(panel), big.mark=",")`\\
+Usable 12-month returns & `r format(sum(panel$return_usable), big.mark=",")`\\
+Matched patents and full returns & `r format(nrow(main), big.mark=",")`\\
+Also complete citation coverage & `r format(nrow(citation), big.mark=",")`\\
+\bottomrule
+\end{tabular*}
+\endgroup
+\par\vspace{0.12in}
+The main sample includes `r format(n_distinct(main$gvkey), big.mark=",")` companies. The citation sample requires full coverage for every linked patent in the company-year.
+
+\panel{Descriptive Statistics}
+\begingroup
+\fontsize{31}{40}\selectfont
+\setlength{\tabcolsep}{0pt}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrr}
+\toprule
+\textbf{Main sample} & \textbf{Mean} & \textbf{Median}\\
+\midrule
+Granted patents & `r sprintf("%.2f", mean(main$patent_count))` & `r sprintf("%.0f", median(main$patent_count))`\\
+Log total assets & `r sprintf("%.2f", mean(main$firm_size))` & `r sprintf("%.2f", median(main$firm_size))`\\
+Profitability (\%) & `r sprintf("%.2f", 100 * mean(main$profitability))` & `r sprintf("%.2f", 100 * median(main$profitability))`\\
+Market-adjusted CAR (\%) & `r sprintf("%.2f", 100 * mean(main$car))` & `r sprintf("%.2f", 100 * median(main$car))`\\
+\bottomrule
+\end{tabular*}
+\endgroup
+\par\vspace{0.12in}
+\postnote{Patent counts are right-skewed, so the regressions use \(\log(1+\text{patent count})\).}
+\end{minipage}
+\hfill
+\begin{minipage}[t]{0.319\textwidth}
+\vspace{0pt}
+\postbody
+
+\panel{Return Measurement}
+\subhead{Formation and return window}
+For grants in year \(t\), we use the company--security link valid on June 30 of \(t+1\) and follow returns from July \(t+1\) through June \(t+2\).
+
+\subhead{Market adjustment and controls}
+We calculate cumulative abnormal return (CAR) by summing the difference between the stock return and the CRSP value-weighted market return each month. In the exit month, we use the delisting return for the stock. The adjusted model includes log total assets, operating income after depreciation divided by total assets, and grant-year indicators. We assume financial information is available six months after the fiscal year-end.
+
+\panel{Patent Quantity and Returns}
+Each bar averages CAR across company-years in its grant-count group. Median CAR rises from `r sprintf("%.2f", groups$Median[1])`\% for one grant to `r sprintf("%.2f", groups$Median[3])`\% for six or more, although the middle halves of the return distributions overlap.
+```
+
+```{r main-chart, fig.width=6.2, fig.height=3.4, out.width="100%", fig.align="center"}
+ggplot(groups, aes(patent_group, Mean)) +
+  geom_col(fill = "#315E81", width = .62) +
+  geom_text(aes(label = sprintf("%.2f%%", Mean)), vjust = -.5, size = 4.6) +
+  scale_x_discrete(labels = paste0(groups$patent_group, "\nN = ", format(groups$N, big.mark = ","))) +
+  scale_y_continuous(expand = expansion(mult = c(0, .15))) +
+  labs(x = NULL, y = "Mean 12-month CAR (%)") +
+  theme_minimal(base_size = 14)
+```
+
+```{=latex}
+\subhead{Regression results}
+\begingroup
+\fontsize{29}{40}\selectfont
+\setlength{\tabcolsep}{0pt}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrr}
+\toprule
+\textbf{Model} & \textbf{N} & \textbf{Estimate} & \textbf{OLS SE}\\
+\midrule
+Unadjusted & `r format(nrow(main), big.mark=",")` & `r sprintf("%.4f", coef(m_simple)[pat_term])` & `r sprintf("%.4f", coef(summary(m_simple))[pat_term, 2])`\\
+Adjusted & `r format(nrow(main), big.mark=",")` & `r sprintf("%.4f", beta)` & `r sprintf("%.4f", coef(summary(m_main))[pat_term, 2])`\\
+\bottomrule
+\end{tabular*}
+\endgroup
+\par\vspace{0.07in}
+\postnote{Estimates are coefficients on \(\log(1+\text{patent count})\). CAR is in decimal units.}
+
+Holding financial controls and grant year fixed, a count of nine grants corresponds to a fitted CAR `r sprintf("%.2f", 100*beta*log(2))` percentage points higher than one with four.
+
+\subhead{Sensitivity checks}
+Adding `r format(nrow(short_window), big.mark = ",")` complete shorter windows ending at delisting gives an adjusted patent coefficient of `r sprintf("%.4f", coef(m_short)[pat_term])` (`r format(nrow(extended), big.mark=",")` company-years). Excluding `r format(nrow(main) - nrow(single_link), big.mark = ",")` company-years with a patent linked to multiple companies gives `r sprintf("%.4f", coef(m_link)[pat_term])` (`r format(nrow(single_link), big.mark=",")` company-years).
+
+\postnote{The delisting check admits shorter return histories. The link check keeps all 12 months and changes which company-years enter.}
+
+\end{minipage}
+\hfill
+\begin{minipage}[t]{0.319\textwidth}
+\vspace{0pt}
+\postbody
+
+\panel{Early Patent Citations}
+\subhead{Measure and sample}
+For each U.S. target patent, we count distinct citing patents granted in the six months after the target grant. We use the citing grant date as a proxy for when the reference became public. We give each linked patent equal weight in the company-year average.
+
+The sample covers 2011--2018 grants and includes `r format(nrow(citation), big.mark=",")` company-years from `r format(n_distinct(citation$gvkey), big.mark=",")` companies. In `r sprintf("%.1f", 100 * mean(citation$citations_6m_mean > 0))`\% of company-years, at least one patent receives a qualifying citation.
+
+We record zero for a complete window without a qualifying citation. The `r format(sum(main$patent_year == 2019), big.mark = ",")` main-sample observations from 2019 are outside the citation sample.
+
+\subhead{Comparison on the same sample}
+Both models include patent quantity, firm size, profitability, and grant-year indicators. The second model adds mean six-month citations per patent.
+\begingroup
+\fontsize{30}{40}\selectfont
+\setlength{\tabcolsep}{0pt}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrr}
+\toprule
+\textbf{Term} & \textbf{Quantity} & \textbf{+ Citations}\\
+\midrule
+Log(1 + patent count) & `r sprintf("%.4f", coef(m_q)[pat_term])` & `r sprintf("%.4f", coef(m_qc)[pat_term])`\\
+Mean six-month citations & & `r sprintf("%.4f", coef(m_qc)[cite_term])`\\
+\bottomrule
+\end{tabular*}
+\endgroup
+\par\vspace{0.16in}
+\subhead{Estimated citation association}
+{\color{navy}\fontsize{47}{54}\selectfont\bfseries `r sprintf("%.2f", 100 * coef(m_qc)[cite_term])` pp\hspace{0.35in}{\color{muted}\fontsize{27}{34}\selectfont\mdseries OLS \(p=\)`r sprintf("%.2f", coef(summary(m_qc))[cite_term, 4])`}\par}
+```
+
+```{r citation-chart, fig.width=6.1, fig.height=1.75, out.width="100%", fig.align="center"}
+interval <- data.frame(low = 100 * cite_ci[1], high = 100 * cite_ci[2],
+                       estimate = 100 * coef(m_qc)[cite_term])
+ggplot(interval, aes(y = 1)) +
+  geom_vline(xintercept = 0, linetype = 2, color = "grey55") +
+  geom_segment(aes(x = low, xend = high, yend = 1), linewidth = 1.3, color = "#315E81") +
+  geom_point(aes(x = estimate), size = 3.8) +
+  scale_y_continuous(NULL, breaks = NULL) +
+  labs(x = "CAR difference (percentage points)") +
+  theme_minimal(base_size = 14)
+```
+
+```{=latex}
+\postnote{The 95\% confidence interval (`r sprintf("%.2f", 100 * cite_ci[1])` to `r sprintf("%.2f", 100 * cite_ci[2])` pp) includes zero.}
+
+\panel{Interpretation}
+The citation interval includes both negative and positive associations. Errors may be correlated across observations for the same company, affecting conventional OLS standard errors. Risk and a gradual price response to patent news remain possible explanations for the return pattern.
+\end{minipage}
+\par
+
+\vfill
+{\color{navy}\fontsize{35}{42}\selectfont\bfseries Study timeline\par}
+\vspace{0.12in}
+{\color{lineblue}\rule{\textwidth}{2pt}\par}
+\vspace{0.16in}
+\begin{minipage}[t]{0.319\textwidth}
+{\color{blue}\fontsize{33}{41}\selectfont\bfseries Year \(t\)\par}
+{\color{ink}\fontsize{29}{38}\selectfont Count grants by company. For the citation sample, track citing patents granted in the following six months.\par}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.319\textwidth}
+{\color{blue}\fontsize{33}{41}\selectfont\bfseries June 30, year \(t+1\)\par}
+{\color{ink}\fontsize{29}{38}\selectfont Apply the information cutoff and identify the linked CRSP security.\par}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.319\textwidth}
+{\color{blue}\fontsize{33}{41}\selectfont\bfseries July \(t+1\) to June \(t+2\)\par}
+{\color{ink}\fontsize{29}{38}\selectfont Sum monthly market-adjusted stock returns over the 12-month main window.\par}
+\end{minipage}
+\par
+
+\vfill
+\begingroup
+\setlength{\fboxsep}{0.23in}
+\noindent\colorbox{pale}{\parbox{\dimexpr\textwidth-2\fboxsep\relax}{%
+{\color{navy}\fontsize{40}{48}\selectfont\bfseries Conclusion\par}
+\vspace{0.11in}
+\begin{minipage}[t]{0.48\linewidth}
+{\color{ink}\fontsize{34}{44}\selectfont\textbf{Patent quantity.} In the main sample, more grants are associated with higher subsequent market-adjusted returns after controlling for size, profitability and grant year.\par}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.48\linewidth}
+{\color{ink}\fontsize{34}{44}\selectfont\textbf{Early citations.} In the common sample, adding citations barely changes the grant-count coefficient. The citation estimate is imprecise.\par}
+\end{minipage}
+}}
+\endgroup
+\par\vspace{0.2in}
+{\color{lineblue}\rule{\textwidth}{1.8pt}\par}
+\vspace{0.1in}
+{\color{muted}\fontsize{22}{28}\selectfont Data from US Patents by WRDS (Patents, Compustat Link, Citations), Compustat North America, and CRSP U.S. Stock and Indexes / CRSP--Compustat Merged.\par}
+```

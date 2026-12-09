@@ -1,0 +1,892 @@
+---
+title: "Corporate Innovation and Future Stock Returns"
+author: "Xi Cheng, Zhou Zhengyu and Xie Hongyi"
+date: "ACCT 3112 · The University of Hong Kong · November 2026"
+abstract: |
+  We study whether annual patent grant counts and six-month forward citations are associated with later stock returns. Among company-years with matched grants and twelve usable monthly returns, groups with more patents earned higher market-adjusted returns on average. The patent-count coefficient remains positive after controlling for firm size, profitability and grant year. Adding citations barely changes that coefficient on the common sample. The 95% confidence interval for the citation coefficient includes zero. Risk and omitted firm characteristics could explain the return differences.
+output:
+  pdf_document:
+    latex_engine: xelatex
+    toc: true
+    toc_depth: 2
+    number_sections: true
+fontsize: 12pt
+geometry: "a4paper,top=23mm,bottom=24mm,left=26mm,right=26mm"
+colorlinks: true
+linkcolor: black
+urlcolor: teal
+header-includes:
+  - \usepackage{booktabs,float}
+  - \floatplacement{figure}{H}
+  - \floatplacement{table}{H}
+  - \setlength{\parskip}{0.58em}
+  - \renewcommand{\arraystretch}{1.19}
+  - \let\regularcontents\tableofcontents
+  - \renewcommand{\tableofcontents}{{\small\setlength{\parskip}{0pt}\regularcontents}}
+  - \AtBeginDocument{\addtocontents{toc}{\protect\setlength{\parskip}{0pt}}}
+params:
+  rebuild_raw: false
+  raw_dir: "data/raw"
+  panel_output: "panel_from_raw.rds"
+  merged_rds: "part_abc_company_year_candidates.rds"
+---
+
+```{r setup, include=FALSE}
+library(dplyr)
+library(ggplot2)
+library(knitr)
+opts_chunk$set(echo = FALSE, message = FALSE, fig.align = "center", fig.pos = "H")
+options(knitr.kable.NA = "N/A")
+if (params$rebuild_raw) {
+  library(readr)
+  library(lubridate)
+  inputs <- c("patents_2011_2019.csv", "patent_links_2011_2019.csv",
+              "citations_2011_2019.csv.gz", "compustat_ps9_raw.rds",
+              "part_b_msf.rds", "part_b_msi.rds", "part_b_link.rds", "part_b_delist.rds")
+  missing <- inputs[!file.exists(file.path(params$raw_dir, inputs))]
+  if (length(missing) > 0) {
+    stop("Missing inputs in ", params$raw_dir, ": ", paste(missing, collapse = ", "))
+  }
+} else {
+  if (!file.exists(params$merged_rds)) {
+    stop("Saved company-year panel not found: ", params$merged_rds,
+         ". Supply that panel or set rebuild_raw = TRUE with all eight WRDS exports.")
+  }
+  panel <- readRDS(params$merged_rds)
+}
+```
+
+```{r read-raw-exports, include=FALSE, eval=params$rebuild_raw}
+patents_raw <- read_csv(
+  file.path(params$raw_dir, "patents_2011_2019.csv"),
+  col_types = cols_only(
+    patnum = col_character(), ptype = col_character(),
+    grantdate = col_date(),
+    appldate = col_date()
+  )
+)
+links_raw <- read_csv(
+  file.path(params$raw_dir, "patent_links_2011_2019.csv"),
+  col_types = cols_only(patnum = col_character(), gvkey = col_character())
+)
+comp_raw <- readRDS(file.path(params$raw_dir, "compustat_ps9_raw.rds"))
+
+stopifnot(
+  nrow(problems(patents_raw)) == 0,
+  nrow(problems(links_raw)) == 0,
+  !any(is.na(patents_raw$patnum)),
+  !any(is.na(patents_raw$grantdate))
+)
+```
+
+```{r patent-grants-and-company-links, include=FALSE, eval=params$rebuild_raw}
+patent_master <- patents_raw %>%
+  distinct(patnum, ptype, grantdate, appldate) %>%
+  mutate(patent_year = year(grantdate)) %>%
+  filter(patent_year >= 2011, patent_year <= 2019)
+
+stopifnot(
+  nrow(patent_master) == length(unique(patent_master$patnum))
+)
+
+link_pairs <- links_raw %>%
+  filter(!is.na(patnum), !is.na(gvkey)) %>%
+  distinct(patnum, gvkey)
+
+link_pairs <- link_pairs %>%
+  mutate(multiple_companies = n() > 1, .by = patnum)
+
+patent_firm <- patent_master %>%
+  inner_join(link_pairs, by = "patnum")
+
+stopifnot(
+  nrow(patent_firm) == nrow(distinct(patent_firm, patnum, gvkey))
+)
+
+firm_patent_counts <- patent_firm %>%
+  summarize(
+    patent_count = n(),
+    multi_company_patents = sum(multiple_companies),
+    .by = c(gvkey, patent_year)
+  )
+```
+
+```{r financial-controls-and-patent-counts, include=FALSE, eval=params$rebuild_raw}
+financial_base <- comp_raw %>%
+  mutate(patent_year = year(datadate)) %>%
+  filter(
+    patent_year >= 2011, patent_year <= 2019,
+    indfmt == "INDL", datafmt == "STD",
+    consol == "C", popsrc == "D"
+  ) %>%
+  arrange(gvkey, patent_year, desc(datadate)) %>%
+  slice_head(n = 1, by = c(gvkey, patent_year))
+
+financial_base <- financial_base %>%
+  filter(curcd == "USD", at > 0, !is.na(oiadp)) %>%
+  mutate(
+    firm_size = log(at),
+    profitability = oiadp / at,
+    formation_date = as.Date(paste0(patent_year + 1, "-06-30")),
+    assumed_available_date = datadate %m+% months(6)
+  ) %>%
+  filter(assumed_available_date <= formation_date) %>%
+  select(
+    gvkey, patent_year, datadate, fyear, curcd, at, oiadp, sich,
+    firm_size, profitability, formation_date, assumed_available_date
+  )
+
+part_a_base <- financial_base %>%
+  left_join(firm_patent_counts, by = c("gvkey", "patent_year")) %>%
+  mutate(
+    patent_link_found = !is.na(patent_count),
+    patents_observed = ifelse(is.na(patent_count), 0, patent_count),
+    log_patents_observed = log(1 + patents_observed),
+    has_multi_link = ifelse(
+      is.na(multi_company_patents), FALSE, multi_company_patents > 0
+    )
+  )
+
+stopifnot(
+  nrow(part_a_base) == nrow(financial_base),
+  nrow(part_a_base) == nrow(distinct(part_a_base, gvkey, patent_year))
+)
+```
+
+```{r monthly-returns-and-security-links, include=FALSE, eval=params$rebuild_raw}
+msf <- readRDS(file.path(params$raw_dir, "part_b_msf.rds"))
+msi <- readRDS(file.path(params$raw_dir, "part_b_msi.rds"))
+link.table <- readRDS(file.path(params$raw_dir, "part_b_link.rds"))
+
+# Restrict broader extracts to the original return window.
+first_month <- as.Date("2012-07-01")
+last_month <- as.Date("2021-06-30")
+msf <- filter(msf, date >= first_month, date <= last_month)
+msi <- filter(msi, date >= first_month, date <= last_month)
+stopifnot(!anyDuplicated(msf[c("permno", "date")]), !anyDuplicated(msi$date))
+
+monthly_returns <- msf %>%
+  left_join(msi, by = "date") %>%
+  mutate(
+    return_month = floor_date(date, "month"),
+    patent_year = year(date) - ifelse(month(date) >= 7, 1, 2)
+  )
+stopifnot(!anyDuplicated(monthly_returns[c("permno", "return_month")]))
+```
+
+```{r formation-date-links, include=FALSE, eval=params$rebuild_raw}
+formation_dates <- tibble(patent_year = 2011:2019) %>%
+  mutate(formation_date = as.Date(paste0(patent_year + 1, "-06-30")))
+
+active_links <- link.table %>%
+  inner_join(formation_dates, by = join_by(linkdt <= formation_date)) %>%
+  filter(is.na(linkenddt) | linkenddt >= formation_date)
+link_conflicts <- active_links %>%
+  count(gvkey, patent_year) %>%
+  filter(n > 1)
+
+stopifnot(nrow(link_conflicts) == 0)
+
+```
+
+```{r delisting-months, include=FALSE, eval=params$rebuild_raw}
+# Use the observed delisting return in the exit month, as in Part B.
+delist <- readRDS(file.path(params$raw_dir, "part_b_delist.rds")) %>%
+  filter(dlstdt >= first_month, dlstdt <= last_month) %>%
+  mutate(
+    delist_month = floor_date(dlstdt, "month"),
+    patent_year = year(dlstdt) - ifelse(month(dlstdt) >= 7, 1, 2),
+    months_required = month(dlstdt) + ifelse(month(dlstdt) >= 7, -6, 6)
+  )
+stopifnot(!anyDuplicated(delist[c("permno", "patent_year")]))
+
+monthly_returns_adjusted <- monthly_returns %>%
+  left_join(
+    delist %>% select(permno, delist_month, dlstdt, dlret),
+    by = c("permno", "return_month" = "delist_month")
+  ) %>%
+  mutate(
+    ret_adjusted = ifelse(is.na(dlstdt), ret, dlret),
+    abn_ret_adjusted = ret_adjusted - vwretd
+  )
+```
+
+```{r company-year-abnormal-returns, include=FALSE, eval=params$rebuild_raw}
+security_car <- monthly_returns_adjusted %>%
+  left_join(
+    delist %>% select(
+      permno, patent_year, exit_month = delist_month, months_required
+    ),
+    by = c("permno", "patent_year")
+  ) %>%
+  filter(is.na(exit_month) | return_month <= exit_month) %>%
+  mutate(months_required = ifelse(is.na(months_required), 12, months_required)) %>%
+  summarize(
+    months_required = max(months_required),
+    observed_rows = n(),
+    distinct_months = n_distinct(return_month),
+    months_with_return = sum(is.finite(abn_ret_adjusted)),
+    car = sum(abn_ret_adjusted),
+    .by = c(permno, patent_year)
+  ) %>%
+  mutate(car = ifelse(observed_rows == months_required &
+                        distinct_months == months_required &
+                        months_with_return == months_required, car, NA_real_)) %>%
+  select(-observed_rows, -distinct_months)
+
+returns <- active_links %>%
+  select(gvkey, patent_year, permno) %>%
+  mutate(
+    window_start = as.Date(paste0(patent_year + 1, "-07-01")),
+    window_end = as.Date(paste0(patent_year + 2, "-06-30"))
+  ) %>%
+  left_join(security_car, by = c("permno", "patent_year"))
+
+```
+
+```{r join-company-years-and-returns, include=FALSE, eval=params$rebuild_raw}
+stopifnot(
+  nrow(returns) == nrow(distinct(returns, gvkey, patent_year)),
+  all(returns$window_start ==
+        as.Date(paste0(returns$patent_year + 1, "-07-01"))),
+  all(returns$window_end ==
+        as.Date(paste0(returns$patent_year + 2, "-06-30")))
+)
+
+part_ab_base <- part_a_base %>%
+  left_join(
+    returns %>% mutate(in_b_table = TRUE),
+    by = c("gvkey", "patent_year")
+  ) %>%
+  mutate(
+    return_usable = !is.na(months_required) &
+      !is.na(months_with_return) &
+      months_required == 12 & months_with_return == 12 & is.finite(car),
+    return_status = ifelse(
+      is.na(in_b_table), "No B record", "Incomplete or missing return"
+    ),
+    return_status = ifelse(
+      return_usable, "Usable 12-month return", return_status
+    )
+  )
+
+stopifnot(nrow(part_ab_base) == nrow(part_a_base))
+```
+
+```{r count-six-month-patent-citations, include=FALSE, eval=params$rebuild_raw}
+count_early_citations <- function(path, targets, batch_size = 500000L) {
+  fields <- c("patnum", "grantdate", "cited_patnum", "cited_pat_gdate",
+              "cited_pat_country", "cite_type", "cite_sequence")
+  source <- gzfile(path, "rt")
+  on.exit(close(source))
+  stopifnot(identical(readLines(source, n = 1L), paste(fields, collapse = ",")))
+
+  grant_date <- format(targets$grantdate)
+  window_end <- format(targets$window_end)
+  complete <- targets$coverage_complete
+  export_months <- character()
+  batches <- list()
+
+  # Read bounded batches because the WRDS citation export is large.
+  repeat {
+    lines <- readLines(source, n = batch_size)
+    if (!length(lines)) break
+    records <- read.csv(
+      text = lines, header = FALSE, col.names = fields,
+      colClasses = c("character", "character", "character", "NULL",
+                     "character", "NULL", "NULL")
+    )
+
+    dates <- records$grantdate
+    has_date <- !is.na(dates) & nzchar(dates)
+    date_values <- unique(dates[has_date])
+    parsed_dates <- as.Date(date_values, format = "%Y-%m-%d")
+    stopifnot(!anyNA(parsed_dates), all(format(parsed_dates) == date_values))
+    export_months <- union(export_months, format(parsed_dates, "%Y-%m"))
+
+    target <- match(records$cited_patnum, targets$patnum)
+    is_target <- !is.na(target) & records$cited_pat_country %in% "US"
+    in_window <- has_date & dates > grant_date[target] & dates <= window_end[target]
+    has_citing_id <- !is.na(records$patnum) & nzchar(records$patnum)
+    incomplete <- is_target & (!has_date | (in_window & !has_citing_id))
+    complete[target[incomplete]] <- FALSE
+    keep <- is_target & in_window & has_citing_id
+    if (any(keep)) {
+      batches[[length(batches) + 1L]] <- distinct(data.frame(
+        target = target[keep], citing = records$patnum[keep]
+      ))
+    }
+  }
+
+  # This catches missing calendar months. Coverage still depends on the original export.
+  expected_months <- format(seq(as.Date("2011-01-01"), as.Date("2019-12-01"),
+                                by = "month"), "%Y-%m")
+  stopifnot(setequal(export_months, expected_months))
+  if (length(batches)) {
+    pairs <- bind_rows(batches) %>% distinct(target, citing)
+    counts <- tabulate(pairs$target, nbins = nrow(targets))
+  } else {
+    counts <- integer(nrow(targets))
+  }
+  counts[!complete] <- NA_integer_
+  data.frame(patnum = targets$patnum, citations_6m = counts,
+             window_end = targets$window_end, coverage_complete = complete)
+}
+
+citation_targets <- patent_master %>%
+  filter(patent_year %in% 2011:2018) %>%
+  select(patnum, grantdate, patent_year) %>%
+  mutate(
+    window_end = grantdate %m+% months(6),
+    cutoff = as.Date(paste0(patent_year + 1, "-06-30")),
+    coverage_complete = window_end <= cutoff & window_end <= as.Date("2019-12-31")
+  )
+
+stopifnot(!anyNA(citation_targets$patnum), all(nzchar(citation_targets$patnum)),
+          !anyDuplicated(citation_targets$patnum), !anyNA(citation_targets$window_end))
+
+citation_metrics <- count_early_citations(
+  file.path(params$raw_dir, "citations_2011_2019.csv.gz"), citation_targets
+)
+```
+
+```{r audit-and-aggregate-citations, include=FALSE, eval=params$rebuild_raw}
+stopifnot(
+  !any(is.na(citation_metrics$patnum)),
+  nrow(citation_metrics) == length(unique(citation_metrics$patnum)),
+  identical(!citation_metrics$coverage_complete, is.na(citation_metrics$citations_6m)),
+  all(citation_metrics$citations_6m >= 0, na.rm = TRUE)
+)
+
+patent_citations <- patent_firm %>%
+  left_join(citation_metrics, by = "patnum")
+
+citation_date_errors <- patent_citations %>%
+  filter(
+    !is.na(citations_6m),
+    is.na(window_end) | window_end != (grantdate %m+% months(6))
+  )
+
+stopifnot(
+  nrow(patent_citations) == nrow(patent_firm),
+  !any(is.na(citation_metrics$window_end)),
+  nrow(citation_date_errors) == 0
+)
+
+```
+
+```{r company-year-citations, include=FALSE, eval=params$rebuild_raw}
+firm_citation_metrics <- patent_citations %>%
+  summarize(
+    citation_patents = n(),
+    citation_complete = all(!is.na(citations_6m) & coverage_complete),
+    citations_6m_total = ifelse(
+      citation_complete, sum(citations_6m), NA_real_
+    ),
+    citations_6m_mean = ifelse(
+      citation_complete, mean(citations_6m), NA_real_
+    ),
+    .by = c(gvkey, patent_year)
+  )
+
+panel <- part_ab_base %>%
+  left_join(firm_citation_metrics, by = c("gvkey", "patent_year")) %>%
+  mutate(
+    citation_usable = return_usable & citation_complete %in% TRUE &
+      is.finite(citations_6m_mean)
+  )
+
+stopifnot(
+  nrow(panel) == nrow(part_ab_base),
+  nrow(panel) == nrow(distinct(panel, gvkey, patent_year))
+)
+saveRDS(panel, params$panel_output)
+```
+
+```{r analysis-samples, include=FALSE}
+needed <- c("gvkey", "patent_year", "patent_link_found", "patent_count",
+            "log_patents_observed", "firm_size", "profitability", "car",
+            "return_usable", "in_b_table", "has_multi_link", "months_required",
+            "months_with_return", "citation_usable", "citation_complete",
+            "citation_patents", "citations_6m_mean")
+missing_columns <- setdiff(needed, names(panel))
+if (length(missing_columns)) {
+  stop("Incomplete company-year panel. Missing columns: ",
+       paste(missing_columns, collapse = ", "))
+}
+stopifnot(!anyNA(panel[c("gvkey", "patent_year", "return_usable",
+                       "patent_link_found", "has_multi_link", "citation_usable")]),
+          !anyDuplicated(panel[c("gvkey", "patent_year")]))
+main <- panel %>%
+  filter(patent_link_found, return_usable) %>%
+  mutate(patent_group = ifelse(patent_count == 1, "1 patent",
+                               ifelse(patent_count <= 5, "2-5 patents", "6+ patents")),
+         patent_group = factor(patent_group, levels = c("1 patent", "2-5 patents", "6+ patents")))
+citation <- main %>% filter(citation_usable)
+extended <- panel %>% filter(patent_link_found, is.finite(car))
+single_link <- main %>% filter(!has_multi_link)
+short_window <- extended %>% filter(!return_usable)
+stopifnot(all(short_window$months_required < 12),
+          all(short_window$months_with_return == short_window$months_required))
+stopifnot(nrow(main) > 0, nrow(citation) > 0,
+          all(main$months_required == 12 & main$months_with_return == 12),
+          all(main$patent_count > 0), all(is.finite(main$car)),
+          all(citation$patent_year %in% 2011:2018),
+          all(citation$citation_complete),
+          all(citation$citation_patents == citation$patent_count),
+          all(is.finite(citation$citations_6m_mean) & citation$citations_6m_mean >= 0),
+          all(is.na(panel$citations_6m_mean[panel$patent_year == 2019])))
+```
+
+```{r return-models, include=FALSE}
+adjusted <- car ~ log_patents_observed + firm_size + profitability + factor(patent_year)
+m_simple <- lm(car ~ log_patents_observed, data = main, na.action = na.fail)
+m_controls <- lm(car ~ log_patents_observed + firm_size + profitability, data = main, na.action = na.fail)
+m_main <- lm(adjusted, data = main, na.action = na.fail)
+m_short <- lm(adjusted, data = extended, na.action = na.fail)
+m_link <- lm(adjusted, data = single_link, na.action = na.fail)
+m_q <- lm(adjusted, data = citation, na.action = na.fail)
+m_qc <- lm(car ~ log_patents_observed + firm_size + profitability +
+             factor(patent_year) + citations_6m_mean, data = citation, na.action = na.fail)
+cite_term <- "citations_6m_mean"
+pat_term <- "log_patents_observed"
+stopifnot(nobs(m_simple) == nrow(main), nobs(m_controls) == nrow(main),
+          nobs(m_main) == nrow(main), nobs(m_short) == nrow(extended),
+          nobs(m_link) == nrow(single_link),
+          nobs(m_q) == nrow(citation), nobs(m_qc) == nrow(citation),
+          identical(rownames(model.frame(m_q)), rownames(model.frame(m_qc))))
+cite_ci <- confint(m_qc, cite_term)
+beta <- unname(coef(m_main)[pat_term])
+pat_ci <- confint(m_main, pat_term)
+```
+
+```{r patent-groups, include=FALSE}
+groups <- main %>%
+  summarize(N = n(), Mean = mean(100 * car), P25 = quantile(100 * car, .25),
+            Median = median(100 * car), P75 = quantile(100 * car, .75),
+            .by = patent_group) %>%
+  arrange(patent_group)
+```
+
+\newpage
+\linespread{1.18}\selectfont
+
+# Introduction
+
+## Two questions about patent grants
+
+1. **Patent quantity.** Do firms with more patent grants earn higher subsequent market-adjusted stock returns?
+2. **Early citations.** At a given grant count, are early patent citations associated with subsequent market-adjusted stock returns?
+
+We count grants to measure observed patent output. A design patent and a utility patent each count as one grant. Commercial prospects can differ even among patents of the same type. Forward citations are references from later patents to earlier inventions. We date each citation by the citing patent’s grant date and require the full six-month window to end by portfolio formation.
+
+We match U.S. patents granted from 2011 through 2019 to companies and count grants by calendar year. For grants in year $t$, we follow stock returns from July of $t+1$ through June of $t+2$. We include company-years with at least one matched grant. If a company-year has no match, its patent count is unknown. The firm may hold patents under a subsidiary’s name or another name the link file missed.
+
+The quantity analysis uses all nine grant cohorts. To study early citations, we refit the quantity model on company-years from 2011 through 2018 with complete six-month citation coverage, then add mean citations per patent. The two models use the same observations, return definition and controls.
+
+\newpage
+
+### Why study future returns? {-}
+
+An invention may raise a company's share price when investors first hear about it. If investors have already priced in the news, the higher valuation need not be followed by higher returns over the next year.
+
+Hall, Jaffe and Trajtenberg (2005) relate patent citations to firms' market values. Kogan et al. (2017) use stock-price reactions around patent grants to measure the economic importance of individual innovations. Their measures allow the value or influence of patents to differ even when grant counts are the same.
+
+Hirshleifer, Hsu and Li (2013) find that innovative efficiency predicts future returns. They measure efficiency as patents or citations per unit of research and development spending. Our model compares grant counts at a given company size and operating profitability. It omits R&D spending, so the patent coefficient cannot measure how efficiently a firm produced its inventions.
+
+Early citations may identify commercially important inventions and help explain returns at a given grant count. Six months, however, allows little time for a later patent application to reach its own grant date. We examine the citation coefficient and its precision, together with the change in fit. A longer citation history could give a different result.
+
+A positive quantity coefficient could reflect differences in industry exposure or risk. Investors may also take time to value an unfamiliar invention. Our market benchmark and financial controls leave these explanations open.
+
+\newpage
+
+# Data and Sample Construction
+
+## Sources and company matching
+
+Each observation represents a company in a calendar grant year. WRDS US Patents supplies grants, citations and links to Compustat companies. Compustat provides annual accounts. CRSP supplies stock and market returns, delisting observations and dated company-security links, as listed in Table 1.
+
+```{r data-sources}
+source_table <- data.frame(
+  Source = c("US Patents", "Compustat Link", "Compustat annual",
+             "CRSP returns", "CCM link history", "Patent citations"),
+  Unit = c("Patent", "Patent and company", "Company and fiscal date",
+           "Security- or market-month", "Dated company-security pair",
+           "Citing and cited patent"),
+  Use = c("Identify grants by date and number", "Attach the Compustat key",
+          "Measure size and profitability", "Construct forward returns",
+          "Find the security at formation", "Count distinct later citations")
+)
+kable(source_table, booktabs = TRUE, caption = "Inputs and the units at which they enter.")
+```
+
+Patent numbers and company identifiers are read as text to retain leading zeros. The extracts contain `r format(if (params$rebuild_raw) nrow(patents_raw) else 2792128, big.mark = ",")` patent records and `r format(if (params$rebuild_raw) nrow(patent_master) else 2682379, big.mark = ",")` distinct grants. We deduplicate patent records before matching them to companies. Each distinct patent–company pair then contributes one grant to the company’s count. All patent types in the extract are eligible.
+
+The link file contains `r format(if (params$rebuild_raw) nrow(link_pairs) else 1469772, big.mark = ",")` distinct patent-company pairs covering `r format(if (params$rebuild_raw) n_distinct(link_pairs$patnum) else 1455860, big.mark = ",")` patents. Of those patents, `r format(if (params$rebuild_raw) n_distinct(link_pairs$patnum[link_pairs$multiple_companies]) else 13077, big.mark = ",")` link to more than one company. Repeated rows for one patent and one company count as a single grant. If a patent links to two companies, each receives one grant and the affected company-years receive a flag for the sensitivity check.
+
+These totals describe the source extracts before financial and return eligibility. Table 2 reports company-year matching, which uses a different unit from the patent-company pairs.
+
+\newpage
+
+### Financial eligibility and annual matching {-}
+
+We select industrial-format, standardized, consolidated domestic-source Compustat records (`INDL/STD/C/D`). Within each company and calendar year, we take the latest fiscal year-end in that format and then require USD reporting, positive assets and recorded operating income after depreciation. A company that changes fiscal year-end therefore contributes at most one observation per calendar year. We assume the accounts become available six calendar months after fiscal year-end and require this date to fall on or before formation.
+
+```{r annual-matching}
+annual_match <- panel %>%
+  summarize(Financial = n(), Linked = sum(patent_link_found),
+            Unlinked = sum(!patent_link_found), Multiple = sum(has_multi_link),
+            .by = patent_year) %>%
+  arrange(patent_year)
+kable(mutate(annual_match, patent_year = as.character(patent_year)), booktabs = TRUE, format.args = list(big.mark = ","),
+      col.names = c("Grant year", "Financial", "Linked", "Unlinked", "Multiple link"),
+      caption = "Annual patent matching in the financial panel. All counts are company-years.")
+```
+
+In Table 2, *unlinked* means that no patent grant was matched to the company-year. *Multiple link* is a subset of linked company-years in which at least one patent also links to another company. In 2011, `r format(annual_match$Linked[annual_match$patent_year == 2011], big.mark = ",")` of `r format(annual_match$Financial[annual_match$patent_year == 2011], big.mark = ",")` eligible company-years have at least one matched grant, including `r format(annual_match$Multiple[annual_match$patent_year == 2011], big.mark = ",")` with a multiple link.
+
+Across all nine years, `r format(sum(annual_match$Linked), big.mark = ",")` financial company-years have at least one matched patent, and `r format(sum(annual_match$Unlinked), big.mark = ",")` have unknown patent counts. We draw the regression sample from the matched group after applying the return screen below.
+
+\newpage
+
+## From financial records to the analysis samples
+
+We join the return table to the financial panel by company identifier (`gvkey`) and grant year. This left join retains all financially eligible company-years. We count company-years without a return record separately from those without a matched patent.
+
+```{r sample-flow}
+with_record <- panel %>% filter(in_b_table %in% TRUE)
+full_return <- panel %>% filter(return_usable)
+remaining <- c(nrow(panel), nrow(with_record), nrow(full_return), nrow(main), nrow(citation))
+flow <- data.frame(
+  Screen = c("Eligible financial records", "Return-table record available",
+             "All 12 monthly returns usable", "At least one linked patent",
+             "Complete six-month citation measure"),
+  Excluded = c(NA, -diff(remaining)), Remaining = remaining
+)
+stopifnot(all(diff(remaining) <= 0), nrow(main) == sum(groups$N))
+kable(flow, booktabs = TRUE, format.args = list(big.mark = ","),
+      caption = "Sequential screens, one row per company-year at each step.")
+```
+
+Of the `r format(nrow(panel), big.mark = ",")` financial company-years in Table 3, `r format(nrow(panel) - nrow(with_record), big.mark = ",")` have no record in the return table. Another `r format(nrow(with_record) - nrow(full_return), big.mark = ",")` have a return record but do not meet the 12-month requirement. Of the `r format(nrow(full_return), big.mark = ",")` company-years with 12 usable monthly returns, `r format(nrow(full_return) - nrow(main), big.mark = ",")` have no matched patent grant. The main sample contains `r format(nrow(main), big.mark = ",")` company-years from `r format(n_distinct(main$gvkey), big.mark = ",")` companies. The same company can appear in more than one year and move between patent groups.
+
+The citation screen excludes all `r format(sum(main$patent_year == 2019 & !main$citation_usable), big.mark = ",")` company-years from the 2019 grant cohort, leaving `r format(nrow(citation), big.mark = ",")` with complete six-month citation coverage. We keep the 2019 cohort in the patent quantity analysis because these company-years have usable grant counts and stock returns.
+
+\newpage
+
+### The typical matched company-year {-}
+
+Table 4 summarizes the `r format(nrow(main), big.mark = ",")` company-years used in the quantity regressions. Profitability is operating income after depreciation divided by total assets. We report profitability and CAR as percentages in the table and use them as decimals in the regressions.
+
+```{r main-descriptives}
+descriptive <- main %>%
+  select(Patents = patent_count, `Log(1 + grants)` = log_patents_observed,
+         `Log assets` = firm_size, `Profitability (%)` = profitability, `CAR (%)` = car) %>%
+  mutate(`Profitability (%)` = 100 * `Profitability (%)`, `CAR (%)` = 100 * `CAR (%)`) %>%
+  tidyr::pivot_longer(everything(), names_to = "Variable", values_to = "value") %>%
+  summarize(Mean = mean(value), SD = sd(value), P25 = quantile(value, .25),
+            Median = median(value), P75 = quantile(value, .75),
+            .by = Variable) %>%
+  arrange(Variable)
+kable(descriptive, digits = 2, booktabs = TRUE, caption = "Main-sample distribution of model variables.")
+```
+
+```{r patent-histogram, fig.height=2.45, fig.width=6.0, fig.cap="Grant counts on the log scale in the main sample."}
+ggplot(main, aes(log_patents_observed)) +
+  geom_histogram(bins = 26, fill = "#315E81", colour = "white") +
+  labs(x = "Log(1 + annual patent grants)", y = "Company-years") +
+  theme_minimal(base_size = 11)
+```
+
+The median count is `r format(median(main$patent_count), big.mark = ",")` grants, compared with a mean of `r sprintf("%.1f", mean(main$patent_count))` and a maximum of `r format(max(main$patent_count), big.mark = ",")`. The $\log(1+P)$ transformation in Figure 1 compresses the upper tail of the grant count.
+
+In the main sample, mean profitability is negative even though the median is positive. The 1st and 99th percentiles are `r sprintf("%.1f", 100 * quantile(main$profitability, .01))`% and `r sprintf("%.1f", 100 * quantile(main$profitability, .99))`%. Large negative observations pull the mean down. We use the recorded ratios in the regressions.
+
+\newpage
+
+# Patent Quantity and Future Returns
+
+## Measuring subsequent returns
+
+For grants in calendar year $t$, we select the CRSP security linked to the company on June 30 of $t+1$. Eligible CCM links have types LC, LU or LS and primary flags C or P. The link must have started by formation and remain valid then. The formation-date screen excludes links established after June 30.
+
+```{r timing-table}
+timing <- data.frame(
+  Stage = c("Patent count", "Financial statements", "Formation", "Holding window"),
+  Example = c("Grants from January to December 2018", "Selected fiscal year-end in 2018",
+              "June 30, 2019", "July 2019 to June 2020")
+)
+kable(timing, booktabs = TRUE, caption = "Study timeline, illustrated for the 2018 grant cohort.")
+```
+
+Table 5 follows the 2018 grant cohort through the end of its return window. For cohorts in the citation analysis, the six-month window after each grant must end by portfolio formation. We assume financial statements become available six months after fiscal year-end. Actual release dates can vary by company.
+
+Let $R_{i,m}$ denote the stock return in month $m$ and $R^{VW}_{m}$ the CRSP value-weighted market return in that month. Our cumulative abnormal return is
+
+$$CAR_{i,t}=\sum_{m=\mathrm{Jul}\ t+1}^{\mathrm{Jun}\ t+2}(R_{i,m}-R^{VW}_{m}).$$
+
+A CAR of 0.05 means that the monthly differences between the stock and market returns add up to five percentage points.
+
+In the delisting month, we replace the regular monthly stock return with CRSP’s delisting return (`dlret`). For stocks that delist before June, the return window ends in the delisting month. The main sample requires one usable observation in every month from July through June. The sensitivity check in Section 3.3 also includes shorter windows with usable returns from July through the delisting month.
+
+\newpage
+
+## Group comparisons and the quantity model
+
+We use three groups based on annual grant counts of one, two to five, and six or more. Each company-year receives equal weight within its group. The median number of grants in the main sample is five. The highest group includes company-years just above the median and others with many more grants.
+
+```{r group-means, fig.height=3.55, fig.width=6.3, fig.cap="Equal-weighted mean 12-month CAR by number of grants. Labels below the bars give company-year counts."}
+ggplot(groups, aes(patent_group, Mean)) +
+  geom_col(width = .60, fill = "#315E81") +
+  geom_text(aes(label = sprintf("%.2f%%", Mean)), vjust = -.45) +
+  scale_x_discrete(labels = paste0(groups$patent_group, "\nN = ", format(groups$N, big.mark = ","))) +
+  scale_y_continuous(expand = expansion(mult = c(0, .14))) +
+  labs(x = NULL, y = "Mean 12-month CAR (%)") +
+  theme_minimal(base_size = 12)
+```
+
+Mean CAR rises across the groups in Figure 2, from `r sprintf("%.2f", groups$Mean[1])`% to `r sprintf("%.2f", groups$Mean[2])`% to `r sprintf("%.2f", groups$Mean[3])`%. The highest group exceeds the lowest by `r sprintf("%.2f", groups$Mean[3] - groups$Mean[1])` percentage points. Other firm characteristics can contribute to the gap. Larger firms, for example, may have more resources to file patent applications and different exposures to market movements.
+
+\newpage
+
+### How much do the return distributions overlap? {-}
+
+P25 and P75 in Table 6 bound the middle half of each group's returns. Median CAR rises across the groups, as mean CAR does.
+
+```{r return-quartiles}
+kable(select(groups, patent_group, N, P25, Median, P75), digits = 2, booktabs = TRUE,
+      col.names = c("Patent group", "Company-years", "P25", "Median", "P75"),
+      caption = "Within-group quartiles of 12-month CAR (%).")
+```
+
+```{r return-boxplots, fig.height=3.3, fig.width=6.2, fig.cap="Central return distributions by grant count. Boxes and whiskers use all observations. Individual outlying points are hidden for legibility."}
+ggplot(main, aes(patent_group, 100 * car)) +
+  geom_hline(yintercept = 0, linetype = 2, colour = "grey55") +
+  geom_boxplot(outlier.shape = NA, width = .48, fill = "#D7E5EC", colour = "#26475E") +
+  coord_cartesian(ylim = c(-105, 105)) +
+  labs(x = NULL, y = "12-month CAR (%)") +
+  theme_minimal(base_size = 12)
+```
+
+In Figure 3, the middle half of returns runs from `r sprintf("%.1f", groups$P25[1])`% to `r sprintf("%.1f", groups$P75[1])`% for one grant and from `r sprintf("%.1f", groups$P25[3])`% to `r sprintf("%.1f", groups$P75[3])`% for six or more. Both ranges cross zero and overlap substantially. The upper quartile for six or more grants is lower than for two to five. These distributions give little basis for ordering two individual companies' future returns by patent count.
+
+\newpage
+
+### Regression specification {-}
+
+We estimate three regressions on the same company-years. The first uses only the log of one plus the grant count as a predictor. In the second, we add log assets and operating profitability. In the third, we add grant-year indicators, giving each cohort its own intercept.
+
+$$CAR_{i,t}=\alpha+\beta\log(1+P_{i,t})+\gamma_1\log(Assets_{i,t})
++\gamma_2 Profitability_{i,t}+\lambda_t+\varepsilon_{i,t}.$$
+
+```{r quantity-regression-table}
+term_names <- c("(Intercept)", pat_term, "firm_size", "profitability")
+labels <- c("Intercept", "Log(1 + grants)", "Log assets", "Profitability",
+            "Grant-year indicators", "Company-years", "R-squared")
+# One column per model. Empty coefficient cells identify omitted terms.
+models <- list(Quantity = m_simple, Financials = m_controls, `With year` = m_main)
+quantity_table <- data.frame(Term = labels)
+for (column in names(models)) {
+  model <- models[[column]]
+  estimates <- coef(summary(model))
+  rows <- match(term_names, rownames(estimates))
+  cells <- ifelse(is.na(rows), "", sprintf("%.4f (%.4f)", estimates[rows, 1], estimates[rows, 2]))
+  quantity_table[[column]] <- c(cells, ifelse(column == "With year", "Yes", "No"),
+                                format(nobs(model), big.mark = ","), sprintf("%.4f", summary(model)$r.squared))
+}
+kable(quantity_table,
+      col.names = c("Term", "Quantity only", "+ Financial controls", "+ Grant-year indicators"),
+      booktabs = TRUE,
+      caption = "Quantity models on the same company-years. Conventional OLS standard errors are in parentheses.")
+```
+
+The quantity coefficient in Table 7 rises from `r sprintf("%.5f", coef(m_simple)[pat_term])` without controls to `r sprintf("%.5f", beta)` with financial controls and grant-year indicators. All three models use the same observations, so sample composition stays fixed across the columns. The final estimate has a conventional standard error of `r sprintf("%.5f", coef(summary(m_main))[pat_term, 2])`.
+
+Each grant cohort has its own holding period. Mean CAR is `r sprintf("%.2f", 100 * mean(main$car[main$patent_year == 2017]))`% for the 2017 cohort and `r sprintf("%.2f", 100 * mean(main$car[main$patent_year == 2019]))`% for the 2019 cohort, whose window ends in June 2021. The year indicators allow a different intercept for each grant cohort. Firms in the same year can still differ in their exposure to industry or market risk. The final model explains `r sprintf("%.1f", 100 * summary(m_main)$r.squared)`% of the variation in CAR in this sample.
+
+\newpage
+
+### Economic magnitude {-}
+
+The coefficient is measured in decimal CAR per unit of $\log(1+P)$. A change in grant count from four to nine doubles $1+P$, from five to ten. Holding log assets, profitability and grant year fixed, the fitted difference is
+
+$$100\,\widehat\beta[\log(10)-\log(5)]
+ = 100\,\widehat\beta\log(2)
+ = \text{`r sprintf("%.2f", 100 * beta * log(2))` percentage points}.$$
+
+The conventional 95% interval for the four-to-nine fitted difference is `r sprintf("%.2f", 100 * log(2) * pat_ci[1])` to `r sprintf("%.2f", 100 * log(2) * pat_ci[2])` percentage points. It reflects sampling uncertainty under the OLS assumptions.
+
+An additional grant changes log quantity more for a company with one patent than for one with twenty. Table 8 applies the same coefficient at different starting counts. The four-to-nine comparison represents five additional grants.
+
+```{r fitted-differences}
+contrasts <- data.frame(From = c(1, 4, 20), To = c(2, 9, 21)) %>%
+  mutate(log_change = log(1 + To) - log(1 + From),
+         difference_pp = 100 * beta * log_change)
+kable(contrasts, digits = c(0, 0, 3, 2), booktabs = TRUE,
+      col.names = c("From (grants)", "To (grants)", "Change in log count", "Fitted CAR (pp)"),
+      caption = "Fitted differences at fixed controls using the adjusted quantity model.")
+```
+
+Table 8 compares fitted CAR at different grant counts while holding the financial controls and grant year fixed. Figure 2 shows the average company-year CAR in each grant-count group without regression controls. Both comparisons describe associations in the observed sample. A causal estimate would require variation in patent grants independent of other drivers of returns.
+
+\newpage
+
+## Two sensitivity checks
+
+Table 9 varies the return window and the treatment of patents linked to more than one company in separate checks. All three regressions in Table 9 use the same specification, with the log of one plus the grant count, log assets, profitability and grant-year indicators.
+
+```{r sample-sensitivity}
+sensitivity <- data.frame(
+  Sample = c("Main (12 full months)", "Allow complete shorter windows", "Exclude multiple-link company-years"),
+  N = c(nobs(m_main), nobs(m_short), nobs(m_link)),
+  Estimate = c(beta, coef(m_short)[pat_term], coef(m_link)[pat_term]),
+  SE = c(coef(summary(m_main))[pat_term, 2], coef(summary(m_short))[pat_term, 2],
+         coef(summary(m_link))[pat_term, 2])
+)
+kable(sensitivity, digits = c(0, 0, 5, 5), booktabs = TRUE,
+      caption = "Adjusted log-grant coefficients under two alternative sample rules.")
+```
+
+**Return-window sensitivity.** We add `r format(nrow(short_window), big.mark = ",")` company-years with complete shorter return windows that end at delisting. The coefficient rises from `r sprintf("%.5f", beta)` to `r sprintf("%.5f", coef(m_short)[pat_term])`. The baseline uses a common 12-month window.
+
+**Multiple-company links.** We exclude company-years with at least one patent linked to more than one company. This removes `r format(nrow(main) - nrow(single_link), big.mark = ",")` observations and gives a coefficient of `r sprintf("%.5f", coef(m_link)[pat_term])`. The check uses the multiple-company links recorded in the source. Missing links and incorrect single-company links can still affect the estimates.
+
+These checks address two rules used to construct the samples. Differences in industry exposure, correlation across observations for the same company and measurement errors shared by the samples remain possible concerns.
+
+\newpage
+
+# Early Patent Citations and Future Returns
+
+## Measuring early attention
+
+We count references from later patents to U.S. target patents. Each distinct citing patent in the WRDS extract counts once per target. The citing patent must have been granted after the target's grant date and no later than six calendar months after that date. We use the citing grant date to approximate when the reference became public.
+
+For example, a target granted on March 15, 2018 has a window from March 16 through September 15. Two distinct citing patents granted on those dates yield two citations. Duplicate records of either citing patent count once.
+
+We average citations across all of a company's linked grants in the year, giving each patent equal weight. If one patent receives two eligible citations and another receives zero over a complete window, the company-year average is one. We include this measure per grant alongside patent quantity.
+
+The company-year average is available only when every linked patent has complete coverage. Averaging only the patents with known counts could favor better-tracked inventions. Patents with complete windows and no qualifying citations contribute zeros to this sparse measure.
+
+\newpage
+
+## Coverage and the common sample
+
+The citation extract ends in December 2019, so late-2019 grants lack a full six-month follow-up. We exclude the entire 2019 grant cohort from the citation analysis.
+
+```{r citation-coverage}
+coverage <- main %>%
+  summarize(Main = n(), Available = sum(citation_usable),
+            Positive = ifelse(Available == 0, NA_integer_,
+                              sum(citation_usable & citations_6m_mean > 0, na.rm = TRUE)),
+            .by = patent_year) %>%
+  arrange(patent_year)
+kable(mutate(coverage, patent_year = as.character(patent_year)), booktabs = TRUE, format.args = list(big.mark = ","),
+      col.names = c("Grant year", "Main sample", "Complete citation coverage", "With an eligible citation"),
+      caption = "Citation coverage. Counts are company-years. The 2019 cohort contributes zero observations to the citation analysis.")
+```
+
+Table 10 shows that `r format(sum(main$patent_year == 2019), big.mark = ",")` main-sample observations are in the excluded 2019 cohort. Earlier cohorts contribute `r format(nrow(citation), big.mark = ",")` observations from `r format(n_distinct(citation$gvkey), big.mark = ",")` companies. Of these company-years, `r format(sum(citation$citations_6m_mean > 0), big.mark = ",")`, or `r sprintf("%.1f", 100 * mean(citation$citations_6m_mean > 0))`%, contain at least one patent with a qualifying early reference. The other `r format(sum(citation$citations_6m_mean == 0), big.mark = ",")` have a valid zero under the six-month definition.
+
+The share is calculated among company-years with complete coverage. The regression averages citations per patent and includes grant count separately.
+
+\newpage
+
+## Does citation intensity add information?
+
+We fit the adjusted quantity model on the `r format(nrow(citation), big.mark = ",")` citation-eligible company-years and then add mean six-month citations per linked patent, $C_{i,t}$. Both models use the same company-year keys, size and profitability controls, and grant-year indicators.
+
+$$\begin{aligned} CAR_{i,t}={}&\alpha+\beta\log(1+P_{i,t})+\delta C_{i,t} \\
+&+\gamma_1\log(Assets_{i,t})+\gamma_2 Profitability_{i,t}+\lambda_t+\varepsilon_{i,t}.\end{aligned}$$
+
+```{r paired-citation-models}
+terms_c <- c("(Intercept)", pat_term, "firm_size", "profitability", cite_term)
+q <- coef(summary(m_q))[terms_c[1:4], , drop = FALSE]
+qc <- coef(summary(m_qc))[terms_c, , drop = FALSE]
+paired <- data.frame(
+  Term = c("Intercept", "Log(1 + grants)", "Log assets", "Profitability",
+           "Mean early citations", "Company-years", "R-squared"),
+  Quantity = c(sprintf("%.4f (%.4f)", q[,1], q[,2]), "",
+               format(nobs(m_q), big.mark = ","), sprintf("%.5f", summary(m_q)$r.squared)),
+  With_citations = c(sprintf("%.4f (%.4f)", qc[,1], qc[,2]),
+               format(nobs(m_qc), big.mark = ","), sprintf("%.5f", summary(m_qc)$r.squared))
+)
+kable(paired, col.names = c("Term", "Baseline", "+ Early citations"),
+      booktabs = TRUE,
+      caption = paste("Citation models on the same company-years.",
+                      "Both control for log assets, profitability and grant year.",
+                      "Conventional OLS standard errors are in parentheses."))
+```
+
+On the common sample in Table 11, the quantity coefficient moves from `r sprintf("%.5f", coef(m_q)[pat_term])` to `r sprintf("%.5f", coef(m_qc)[pat_term])` when citations enter. The full-sample coefficient of `r sprintf("%.5f", beta)` also includes the 2019 cohort. A comparison with that estimate would combine a change in specification with a change in sample.
+
+The citation coefficient is `r sprintf("%.5f", coef(m_qc)[cite_term])`. Adding citations moves in-sample $R^2$ from `r sprintf("%.5f", summary(m_q)$r.squared)` to `r sprintf("%.5f", summary(m_qc)$r.squared)`, a small gain in fit.
+
+\newpage
+
+### How precise is the citation estimate? {-}
+
+Holding grant count, financial controls and grant year fixed, one more six-month citation per patent on average corresponds to a fitted CAR difference of `r sprintf("%.2f", 100 * coef(m_qc)[cite_term])` percentage points. Fewer than one in four company-years has any qualifying citations.
+
+```{r citation-interval, fig.width=6.0, fig.height=2.55, fig.cap="Conventional 95% OLS interval for one additional average six-month citation per patent. The dashed line marks zero."}
+interval <- data.frame(estimate = 100 * coef(m_qc)[cite_term],
+                       low = 100 * cite_ci[1], high = 100 * cite_ci[2])
+ggplot(interval, aes(y = 1)) +
+  geom_vline(xintercept = 0, linetype = 2, colour = "grey55") +
+  geom_segment(aes(x = low, xend = high, yend = 1), linewidth = 1.4, colour = "#315E81") +
+  geom_point(aes(x = estimate), size = 3.5) +
+  scale_y_continuous(NULL, breaks = NULL) +
+  labs(x = "Difference in 12-month CAR (percentage points)") +
+  theme_minimal(base_size = 12)
+```
+
+The interval in Figure 4 runs from `r sprintf("%.2f", 100 * cite_ci[1])` to `r sprintf("%.2f", 100 * cite_ci[2])` percentage points, with a conventional two-sided $p$-value of `r sprintf("%.2f", coef(summary(m_qc))[cite_term, 4])`. The interval includes both negative and positive associations.
+
+These estimates concern citations in the first six months. Citations accumulated over several years could yield a different result.
+
+\newpage
+
+# Discussion
+
+**Sample coverage.** Our results concern companies with identified grants. Table 3 includes `r format(nrow(full_return) - nrow(main), big.mark = ",")` company-years with usable returns and no matched patent. These may be nonpatenting firms or firms whose patents the links missed. The comparison cannot establish how a firm's returns change when it starts patenting.
+
+**Interpreting the return difference.** Industry exposure could explain some of the return difference. Firms that patent heavily may be especially sensitive to changes in demand or financing conditions. Each month, we subtract the same value-weighted market return from every security. The grant-year indicators account for common differences across cohorts. A risk premium, an omitted firm characteristic or a gradual price response to patent news could each produce the positive association. Distinguishing mispricing from risk would require a richer risk benchmark or a design that isolates the price response to innovation news.
+
+**Measuring early citations.** We date a reference by the citing patent's grant. The reference may have appeared earlier in a published application. The short window omits citations in patents granted more than six months later. Citation practices may also differ across patent types.
+
+**Statistical uncertainty.** We report conventional OLS standard errors from `summary(lm())`. Errors may be correlated across years for the same company or across firms exposed to the same industry shock. Either form of dependence can affect conventional standard errors. The overlapping distributions in Figure 3 show how much individual returns vary within each patent group. Figure 4 shows uncertainty around the estimated citation coefficient.
+
+\newpage
+
+# Conclusion
+
+Among company-years with matched grants and 12 usable monthly returns, those with more grants earned higher subsequent market-adjusted returns on average. The association remains positive after controlling for size, operating profitability and grant year. Holding those controls fixed, fitted CAR is `r sprintf("%.2f", 100 * beta * log(2))` percentage points higher at nine grants than at four. The grant-count coefficient remains positive in both sensitivity checks. One adds complete shorter return windows ending at delisting. The other excludes company-years with at least one patent linked to more than one company.
+
+Adding mean six-month citations per patent barely changes the grant-count coefficient on the common 2011–2018 sample. The 95% confidence interval for the citation coefficient includes zero and spans sizable differences in both directions. The sample provides clearer evidence of an association between grant counts and subsequent returns than of an additional association with early citations.
+
+**Knit from the merged data.** Place `part_abc_company_year_candidates.rds` in the same folder as both R Markdown files and knit each in a fresh R session. If the panel is stored elsewhere, set `merged_rds` to the panel file's path in both R Markdown files. Both files build their samples from the panel, fit OLS models and use `confint()` to compute conventional confidence intervals. Tables and figures multiply decimal values by 100 when reporting percentages or percentage points.
+
+**Rebuild from WRDS exports.** In the report, set `rebuild_raw: true` and point `raw_dir` to the folder containing the eight original inputs. The setup chunk lists their filenames.
+
+- **WRDS US Patents.** Patent grants, patent-to-company links, and patent citations.
+- **Compustat.** Annual company fundamentals.
+- **CRSP and CCM.** Monthly stock returns, monthly market returns, dated company-to-security links, and delisting data.
+
+The report saves the rebuilt panel to `panel_output`, which defaults to `panel_from_raw.rds`. To regenerate the poster with this panel, set the poster's `merged_rds` to that file. The rebuild checks for duplicate keys and verifies that each CAR uses a complete return window. It also checks that the citation export contains records for each expected month. Full citation coverage still depends on the original export. Knit with XeLaTeX and the R packages `rmarkdown`, `knitr`, `ggplot2`, `tidyr` and `dplyr` 1.1 or later. The poster uses the Latin Modern Sans font files from the TeX distribution. Raw mode also uses `readr` and `lubridate`.
+
+\newpage
+
+# References {-}
+
+Hall, B. H., Jaffe, A., and Trajtenberg, M. (2005). Market value and patent citations. *RAND Journal of Economics*, 36(1), 16–38. [Published article](https://www.jstor.org/stable/1593752).
+
+Hirshleifer, D., Hsu, P.-H., and Li, D. (2013). Innovative efficiency and stock returns. *Journal of Financial Economics*, 107(3), 632–654. [Journal article](https://doi.org/10.1016/j.jfineco.2012.09.011).
+
+Kogan, L., Papanikolaou, D., Seru, A., and Stoffman, N. (2017). Technological innovation, resource allocation, and growth. *Quarterly Journal of Economics*, 132(2), 665–712. [Journal article](https://doi.org/10.1093/qje/qjw040).
+
+**Data sources**
+
+Wharton Research Data Services. *US Patents by WRDS*. Patents, Compustat Link, and Citations tables. Patent grants and company links were extracted in November 2026. Identifiers and patent grant dates provide the basis for the counts and six-month citation windows. [WRDS database description](https://wrds-www.wharton.upenn.edu/pages/analytics/wrds-us-patents/).
+
+S&P Global Market Intelligence. *Compustat North America, Fundamentals Annual*. Financial statements accessed through WRDS. The study uses a previously saved Compustat extract with an unrecorded download date.
+
+Center for Research in Security Prices. *CRSP U.S. Stock and Indexes* and *CRSP/Compustat Merged Database*. Monthly stock and value-weighted market returns, delisting data and link history accessed through WRDS. The return analysis covers July 2012 through June 2021.
